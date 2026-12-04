@@ -4,56 +4,37 @@
 static_assert(sizeof(void*) == 4, "FastExit.asi must be built for Win32.");
 
 namespace {
-constexpr DWORD kGtaLoadStateRva = 0x0088D4C0;
-constexpr DWORD kGtaHwndRva = 0x0088CF88;
-constexpr DWORD kGtaQuitCallRva = 0x0017BA5F;
-constexpr DWORD kGtaDrawQuitScreenRva = 0x0017D860;
-constexpr DWORD kMaxWaitForSampMs = 300000;
+constexpr DWORD kGtaLoadStateRva = 0x88D4C0;
+constexpr DWORD kGtaHwndRva = 0x88CF88;
+constexpr DWORD kGtaQuitCallRva = 0x17BA5F;
+constexpr DWORD kGtaDrawQuitScreenRva = 0x17D860;
 constexpr DWORD kMaxWaitForWindowMs = 30000;
-constexpr WCHAR kIniName[] = L"FastExit.ini";
-constexpr WCHAR kIniSection[] = L"Settings";
-constexpr WCHAR kIniKey[] = L"Exit mode";
+constexpr DWORD kMaxWaitForSampMs = 300000;
 
 struct SampVersion {
     DWORD entryPointRva;
+    DWORD quitThunkRva;
     DWORD quitBodyRva;
     DWORD netGameSlotRva;
 };
 
 constexpr SampVersion kSampVersions[] = {
-    {0x31DF13, 0x0B28B0, 0x21A0F8}, // R1
-    {0x3195DD, 0x0B2A80, 0x21A100}, // R2
-    {0x0CC490, 0x0C46C0, 0x26E8DC}, // R3
-    {0x0CC4D0, 0x0C4700, 0x26E8DC}, // R3-1
-    {0x0CBCB0, 0x0C3E90, 0x26EA0C}, // R4
-    {0x0CBCD0, 0x0C3EC0, 0x26EA0C}, // R4-2
-    {0x0CBC90, 0x0C3E80, 0x26EB94}, // R5-1 / R5-2
-    {0x0FDB60, 0x0C5550, 0x2ACA24}, // DL-R1 / DL-R1-2
+    {0x31DF13, 0x064D70, 0x0B28B0, 0x21A0F8}, // R1
+    {0x3195DD, 0x064E40, 0x0B2A80, 0x21A100}, // R2
+    {0x0CC490, 0x068270, 0x0C46C0, 0x26E8DC}, // R3
+    {0x0CC4D0, 0x068270, 0x0C4700, 0x26E8DC}, // R3-1, Arizona с тем же обработчиком
+    {0x0CBCB0, 0x0689A0, 0x0C3E90, 0x26EA0C}, // R4
+    {0x0CBCD0, 0x0689E0, 0x0C3EC0, 0x26EA0C}, // R4-2
+    {0x0CBC90, 0x0689E0, 0x0C3E80, 0x26EB94}, // R5-1 / R5-2
+    {0x0FDB60, 0x068420, 0x0C5550, 0x2ACA24}, // DL-R1 / DL-R1-2
 };
 
-unsigned g_exitMode;
-WNDPROC g_gtaWndProc;
-using DrawQuitScreen = void(__thiscall*)(void*);
-DrawQuitScreen g_drawQuitScreen;
-const DWORD* g_sampNetGameSlot;
-const void* g_sampQuitContinuation;
+WNDPROC g_previousWndProc;
 
-const IMAGE_OPTIONAL_HEADER32* GetImageHeader(HMODULE module) {
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
-    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) {
-        return nullptr;
-    }
-
-    const auto* bytes = reinterpret_cast<const BYTE*>(module);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(bytes + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        return nullptr;
-    }
-    return &nt->OptionalHeader;
-}
-
-bool ContainsRva(DWORD imageSize, DWORD rva, DWORD size) {
-    return rva < imageSize && size <= imageSize - rva;
+const IMAGE_OPTIONAL_HEADER32& ImageHeader(const BYTE* base) {
+    // base получен от загрузчика Windows и указывает на уже отображённый PE32.
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    return reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew)->OptionalHeader;
 }
 
 bool IsExecutableRange(const void* address, SIZE_T size) {
@@ -68,284 +49,180 @@ bool IsExecutableRange(const void* address, SIZE_T size) {
         && size <= region.RegionSize - offset;
 }
 
-bool BuildIniPath(HMODULE module, WCHAR (&path)[MAX_PATH]) {
-    const DWORD length = GetModuleFileNameW(module, path, MAX_PATH);
-    if (!length || length >= MAX_PATH) {
-        return false;
-    }
-
-    WCHAR* name = path + length;
-    while (name != path && name[-1] != L'\\' && name[-1] != L'/') {
-        --name;
-    }
-    if (name == path || path + MAX_PATH - name < ARRAYSIZE(kIniName)) {
-        return false;
-    }
-    for (unsigned i = 0; i < ARRAYSIZE(kIniName); ++i) {
-        name[i] = kIniName[i];
-    }
-    return true;
+[[noreturn]] void __cdecl KillGame() {
+    TerminateProcess(GetCurrentProcess(), 0);
+    ExitProcess(0); // Запасной выход, если TerminateProcess вернёт ошибку.
 }
 
-void CreateDefaultIni(const WCHAR* path) {
-    const HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return;
-    }
-
-    constexpr char body[] =
-        "[Settings]\r\n"
-        "; 0 — штатный выход; 1 — ExitProcess; 2 — TerminateProcess.\r\n"
-        "; Меню GTA, /q и /quit в SA:MP, Alt+F4 и кнопка закрытия окна.\r\n"
-        "Exit mode=0\r\n";
-    DWORD written;
-    WriteFile(file, body, sizeof(body) - 1, &written, nullptr);
-    CloseHandle(file);
-}
-
-unsigned ParseExitMode(const WCHAR* text) {
-    while (*text == L' ' || (*text >= L'\t' && *text <= L'\r')) {
-        ++text;
-    }
-    if (*text == L'+') {
-        ++text;
-    }
-
-    unsigned value = 0;
-    while (*text >= L'0' && *text <= L'9') {
-        if (value < 2) {
-            value = value * 10 + (*text - L'0');
-            if (value > 2) {
-                value = 2;
-            }
-        }
-        ++text;
-    }
-    return *text ? 0 : value;
-}
-
-unsigned LoadExitMode(HMODULE module) {
-    WCHAR path[MAX_PATH];
-    if (!BuildIniPath(module, path)) {
-        return 0;
-    }
-    CreateDefaultIni(path);
-
-    WCHAR raw[64];
-    GetPrivateProfileStringW(kIniSection, kIniKey, L"0", raw, ARRAYSIZE(raw), path);
-    const unsigned mode = ParseExitMode(raw);
-    const WCHAR normalized[] = {static_cast<WCHAR>(L'0' + mode), L'\0'};
-    WritePrivateProfileStringW(kIniSection, kIniKey, normalized, path);
-    return mode;
-}
-
-void HardExitIfEnabled() {
-    if (g_exitMode == 1) {
-        ExitProcess(0);
-    }
-    if (g_exitMode == 2) {
-        TerminateProcess(GetCurrentProcess(), 0);
-    }
-}
-
-template<typename Target>
-DWORD RelativeBranch(Target* target, const void* nextInstruction) {
-    // В x86 адрес назначения вычисляется по модулю 2^32.
-    return reinterpret_cast<DWORD>(target) - reinterpret_cast<DWORD>(nextInstruction);
+DWORD RelativeKillBranch(const BYTE* nextInstruction) {
+    return reinterpret_cast<DWORD>(&KillGame) - reinterpret_cast<DWORD>(nextInstruction);
 }
 
 template<typename Word>
-bool ExchangeCode(void* address, Word expected, Word replacement) {
-    if ((reinterpret_cast<DWORD>(address) & (sizeof(Word) - 1)) || !IsExecutableRange(address, sizeof(Word))) {
-        return false;
-    }
-
+void ExchangeCode(BYTE* address, Word expected, Word replacement) {
     DWORD oldProtection;
     if (!VirtualProtect(address, sizeof(Word), PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        return false;
+        return;
     }
 
     Word previous;
     if constexpr (sizeof(Word) == sizeof(LONG)) {
         previous = static_cast<Word>(InterlockedCompareExchange(
-            static_cast<volatile LONG*>(address), static_cast<LONG>(replacement), static_cast<LONG>(expected)));
+            reinterpret_cast<volatile LONG*>(address), static_cast<LONG>(replacement), static_cast<LONG>(expected)));
     } else {
         previous = static_cast<Word>(InterlockedCompareExchange64(
-            static_cast<volatile LONG64*>(address), static_cast<LONG64>(replacement), static_cast<LONG64>(expected)));
+            reinterpret_cast<volatile LONG64*>(address), static_cast<LONG64>(replacement), static_cast<LONG64>(expected)));
     }
 
     DWORD unusedProtection;
     VirtualProtect(address, sizeof(Word), oldProtection, &unusedProtection);
-    if (previous != expected) {
-        return false;
+    if (previous == expected) {
+        FlushInstructionCache(GetCurrentProcess(), address, sizeof(Word));
     }
-    FlushInstructionCache(GetCurrentProcess(), address, sizeof(Word));
-    return true;
 }
 
-void __fastcall HookGtaQuitScreen(void* menu) {
-    g_drawQuitScreen(menu);
-    HardExitIfEnabled();
-}
-
-bool InstallGtaQuitHook(HMODULE module, DWORD imageSize) {
-    auto* const base = reinterpret_cast<BYTE*>(module);
+void PatchGtaQuit(BYTE* base) {
     auto* const call = base + kGtaQuitCallRva;
-    auto* const draw = base + kGtaDrawQuitScreenRva;
-    if (!ContainsRva(imageSize, kGtaQuitCallRva - 2, 9) || !ContainsRva(imageSize, kGtaDrawQuitScreenRva, 6)
-        || !IsExecutableRange(call - 2, 9) || !IsExecutableRange(draw, 6)) {
-        return false;
-    }
-    if (call[-2] != 0xEB || call[-1] != 0x0C || call[0] != 0xE8 || call[5] != 0xEB || call[6] != 0x05
+    const auto* const draw = base + kGtaDrawQuitScreenRva;
+    if (!IsExecutableRange(call - 2, 9) || !IsExecutableRange(draw, 6)
+        || call[-2] != 0xEB || call[-1] != 0x0C || call[0] != 0xE8 || call[5] != 0xEB || call[6] != 0x05
         || *reinterpret_cast<const DWORD*>(draw) != 0x5614EC83 || draw[4] != 0x8B || draw[5] != 0xF1) {
-        return false;
+        return;
     }
 
-    // DrawQuitGameScreen сохраняет настройки GTA и выставляет флаг выхода.
-    g_drawQuitScreen = reinterpret_cast<DrawQuitScreen>(draw);
-    return ExchangeCode(call + 1, RelativeBranch(draw, call + 5), RelativeBranch(&HookGtaQuitScreen, call + 5));
+    // Меняем только выровненный операнд call. DrawQuitGameScreen не вызывается.
+    ExchangeCode(call + 1, kGtaDrawQuitScreenRva - kGtaQuitCallRva - 5, RelativeKillBranch(call + 5));
 }
 
-__declspec(naked) void __cdecl CallOriginalSampQuit() {
-    __asm {
-        mov eax, g_sampNetGameSlot
-        mov eax, [eax]
-        jmp dword ptr [g_sampQuitContinuation]
-    }
+ULONGLONG JumpInstruction(DWORD displacement) {
+    return (static_cast<ULONGLONG>(displacement) << 8) | 0xE9;
 }
 
-void __cdecl HookSampQuit() {
-    CallOriginalSampQuit();
-    HardExitIfEnabled();
+void RedirectQuitJump(BYTE* site, ULONGLONG expected) {
+    constexpr ULONGLONG tailMask = 0xFFFFFF0000000000ull;
+    ExchangeCode(site, expected, (expected & tailMask) | JumpInstruction(RelativeKillBranch(site + 5)));
 }
 
-bool InstallSampQuitHook(HMODULE module, DWORD imageSize, const SampVersion& version) {
-    if (!ContainsRva(imageSize, version.quitBodyRva, sizeof(ULONGLONG))
-        || !ContainsRva(imageSize, version.netGameSlotRva, sizeof(DWORD))) {
-        return false;
-    }
-
-    auto* const base = reinterpret_cast<BYTE*>(module);
-    auto* const body = base + version.quitBodyRva;
-    g_sampNetGameSlot = reinterpret_cast<const DWORD*>(base + version.netGameSlotRva);
-    g_sampQuitContinuation = body + 5;
-
-    // mov eax,[netGameSlot]; test eax,eax; первые 8 байт включают opcode jz.
-    // Меняем только mov на jmp. Обёртка воспроизводит mov и выполняет весь оригинал.
-    constexpr ULONGLONG suffix = 0x74C0850000000000ull;
-    const ULONGLONG expected = suffix | (static_cast<ULONGLONG>(reinterpret_cast<DWORD>(g_sampNetGameSlot)) << 8) | 0xA1;
-    const ULONGLONG replacement = suffix | (static_cast<ULONGLONG>(RelativeBranch(&HookSampQuit, body + 5)) << 8) | 0xE9;
-    return ExchangeCode(body, expected, replacement);
-}
-
-void ApplySampQuitHook(HMODULE module) {
-    const auto* image = GetImageHeader(module);
-    if (image) {
-        for (const auto& version : kSampVersions) {
-            if (version.entryPointRva == image->AddressOfEntryPoint) {
-                InstallSampQuitHook(module, image->SizeOfImage, version);
-                break;
-            }
+void PatchSampQuit(BYTE* base) {
+    const auto& image = ImageHeader(base);
+    for (const auto& version : kSampVersions) {
+        if (version.entryPointRva != image.AddressOfEntryPoint) {
+            continue;
         }
+        if (version.netGameSlotRva + sizeof(DWORD) > image.SizeOfImage) {
+            return;
+        }
+        auto* const body = base + version.quitBodyRva;
+        if (!IsExecutableRange(body, sizeof(ULONGLONG))) {
+            return;
+        }
+
+        constexpr ULONGLONG bodyTail = 0x74C0850000000000ull;
+        constexpr ULONGLONG opcodeAndTailMask = 0xFFFFFF00000000FFull;
+        const ULONGLONG slot = reinterpret_cast<DWORD>(base + version.netGameSlotRva);
+        const ULONGLONG expected = bodyTail | (slot << 8) | 0xA1;
+        const auto original = *reinterpret_cast<const volatile ULONGLONG*>(body);
+        if (original == expected) {
+            // Штатный mov eax,[netGameSlot], включая прямой вызов тела.
+            RedirectQuitJump(body, expected);
+        } else if ((original & opcodeAndTailMask) != (bodyTail | 0xE9)) {
+            return;
+        }
+
+        // Обе чат-команды используют этот переход даже при перехвате тела SAMPFUNCS.
+        auto* const thunk = base + version.quitThunkRva;
+        if (IsExecutableRange(thunk, sizeof(ULONGLONG))) {
+            constexpr ULONGLONG thunkTail = 0xCCCCCC0000000000ull;
+            const DWORD displacement = version.quitBodyRva - version.quitThunkRva - 5;
+            RedirectQuitJump(thunk, thunkTail | JumpInstruction(displacement));
+        }
+        return;
     }
 }
 
 LRESULT CALLBACK HookGtaWndProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
-    if ((msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE) || msg == WM_CLOSE) {
-        HardExitIfEnabled();
+    if (msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_CLOSE)) {
+        KillGame();
     }
-    return CallWindowProcA(g_gtaWndProc, window, msg, wp, lp);
+    return CallWindowProcA(g_previousWndProc, window, msg, wp, lp);
 }
 
 bool InstallWindowCloseHook(HWND window) {
-    if (!window || !IsWindow(window)) {
+    if (!window) {
         return false;
     }
 
-    g_gtaWndProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrA(window, GWLP_WNDPROC));
-    if (!g_gtaWndProc) {
+    g_previousWndProc = reinterpret_cast<WNDPROC>(GetWindowLongA(window, GWL_WNDPROC));
+    if (!g_previousWndProc) {
         return false;
     }
-    const LONG_PTR previous = SetWindowLongPtrA(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookGtaWndProc));
+
+    const LONG previous = SetWindowLongA(window, GWL_WNDPROC, reinterpret_cast<LONG>(&HookGtaWndProc));
     if (!previous) {
         return false;
     }
-    g_gtaWndProc = reinterpret_cast<WNDPROC>(previous);
+    g_previousWndProc = reinterpret_cast<WNDPROC>(previous);
     return true;
 }
 
-bool IsSupportedGta(HMODULE module, const IMAGE_OPTIONAL_HEADER32* image) {
-    if (!image || reinterpret_cast<DWORD>(module) != image->ImageBase
-        || !ContainsRva(image->SizeOfImage, kGtaLoadStateRva, sizeof(DWORD))) {
+bool IsSupportedGta(const BYTE* base) {
+    const auto& image = ImageHeader(base);
+    const auto* signature = base + 0x1000;
+    if (reinterpret_cast<DWORD>(base) != image.ImageBase || image.SizeOfImage < kGtaLoadStateRva + sizeof(DWORD)
+        || !IsExecutableRange(signature, sizeof(DWORD))) {
         return false;
     }
-    const auto* textStart = reinterpret_cast<const DWORD*>(reinterpret_cast<const BYTE*>(module) + 0x1000);
-    if (!IsExecutableRange(textStart, sizeof(*textStart))) {
-        return false;
-    }
-    return *textStart == 0x53EC8B55 || *textStart == 0x16197BE9; // compact, Hoodlum
+    const DWORD entry = *reinterpret_cast<const DWORD*>(signature);
+    return entry == 0x53EC8B55 || entry == 0x16197BE9; // compact, Hoodlum
 }
 
-DWORD WINAPI InitializePlugin(void* module) {
-    g_exitMode = LoadExitMode(static_cast<HMODULE>(module));
-    if (!g_exitMode) {
-        return 0;
-    }
-
-    HMODULE self;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-        reinterpret_cast<LPCWSTR>(&InitializePlugin), &self)) {
-        return 0;
-    }
-
-    const HMODULE gta = GetModuleHandleW(nullptr);
-    const auto* image = GetImageHeader(gta);
-    const bool knownGta = IsSupportedGta(gta, image);
+DWORD WINAPI InitializePlugin(void*) {
+    auto* const gta = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    const bool knownGta = IsSupportedGta(gta);
     if (knownGta) {
-        InstallGtaQuitHook(gta, image->SizeOfImage);
+        PatchGtaQuit(gta);
     }
 
-    const auto* base = reinterpret_cast<const BYTE*>(gta);
-    const auto* loadState = reinterpret_cast<const volatile DWORD*>(base + kGtaLoadStateRva);
-    const auto* window = reinterpret_cast<const volatile HWND*>(base + kGtaHwndRva);
-    const DWORD windowWaitStarted = GetTickCount();
-    DWORD sampWaitStarted = windowWaitStarted;
+    const auto* const loadState = reinterpret_cast<const volatile DWORD*>(gta + kGtaLoadStateRva);
+    const auto* const window = reinterpret_cast<const volatile HWND*>(gta + kGtaHwndRva);
+    const DWORD started = GetTickCount();
+    DWORD sampWaitStarted = started;
     bool windowPending = knownGta;
     bool sampPending = true;
-    while (windowPending || sampPending) {
+    do {
         const DWORD now = GetTickCount();
-        if (windowPending && (now - windowWaitStarted >= kMaxWaitForWindowMs || InstallWindowCloseHook(*window))) {
+        if (windowPending && (now - started >= kMaxWaitForWindowMs || InstallWindowCloseHook(*window))) {
             windowPending = false;
         }
         if (sampPending) {
+            HMODULE samp;
             if (knownGta && *loadState < 9) {
                 sampWaitStarted = now;
-            } else {
-                HMODULE samp;
-                if (GetModuleHandleExW(0, L"samp.dll", &samp)) {
-                    ApplySampQuitHook(samp);
-                    FreeLibrary(samp);
-                    sampPending = false;
-                } else if (now - sampWaitStarted >= kMaxWaitForSampMs) {
-                    sampPending = false;
-                }
+            } else if (GetModuleHandleExW(0, L"samp.dll", &samp)) {
+                PatchSampQuit(reinterpret_cast<BYTE*>(samp));
+                FreeLibrary(samp);
+                sampPending = false;
+            } else if (now - sampWaitStarted >= kMaxWaitForSampMs) {
+                sampPending = false;
             }
         }
         if (windowPending || sampPending) {
             Sleep(windowPending ? 50 : 100);
         }
-    }
+    } while (windowPending || sampPending);
     return 0;
 }
 } // namespace
 
 extern "C" BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
-    if (reason == DLL_PROCESS_ATTACH) {
+    // Установленные перехваты должны жить до завершения процесса.
+    if (reason == DLL_PROCESS_ATTACH && GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(module), &module)) {
 #ifdef NDEBUG
         DisableThreadLibraryCalls(module);
 #endif
-        if (const HANDLE thread = CreateThread(nullptr, 0, InitializePlugin, module, 0, nullptr)) {
+        if (const HANDLE thread = CreateThread(nullptr, 0, InitializePlugin, nullptr, 0, nullptr)) {
             CloseHandle(thread);
         }
     }
